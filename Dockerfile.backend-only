@@ -1,0 +1,34 @@
+# 简化 Dockerfile - 只构建后端
+# 前端从现有镜像复制
+
+FROM golang:1.26.1-alpine AS builder
+ENV GO111MODULE=on CGO_ENABLED=0
+
+WORKDIR /build
+
+ADD go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+# 从现有镜像复制前端（硬编码镜像名）
+COPY --from=calciumion/new-api:latest /web/default/dist ./web/default/dist
+COPY --from=calciumion/new-api:latest /web/classic/dist ./web/classic/dist
+
+RUN go build -ldflags "-s -w -X 'github.com/QuantumNous/new-api/common.Version=$(cat VERSION)'" -o new-api
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata libasan8 wget \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-ca-certificates
+
+# 从现有镜像复制前端和许可证文件
+COPY --from=calciumion/new-api:latest /web /web
+COPY --from=calciumion/new-api:latest /licenses /licenses
+
+COPY --from=builder /build/new-api /
+EXPOSE 3000
+WORKDIR /data
+ENTRYPOINT ["/new-api"]

@@ -783,6 +783,72 @@ func FailTaskInfo(reason string) *TaskInfo {
 	}
 }
 
+// stripCacheControlModels 定义需要剥离 cache_control 的模型列表
+// 这些模型通过 OpenAI 协议接入时不支持 cache_control 字段
+var stripCacheControlModels = map[string]bool{
+	"glm-5.2": true,
+	// 未来可以添加更多模型，例如：
+	// "glm-5.1": true,
+}
+
+// shouldStripCacheControl 判断是否需要剥离 cache_control
+// 条件：渠道类型为 OpenAI 且模型在剥离列表中
+func shouldStripCacheControl(channelType int, modelName string) bool {
+	// 仅对 OpenAI 类型渠道（1-6）生效
+	if channelType < 1 || channelType > 6 {
+		return false
+	}
+	return stripCacheControlModels[modelName]
+}
+
+// stripCacheControlFromMessages 从消息内容中剥离 cache_control 字段
+func stripCacheControlFromMessages(data map[string]interface{}) {
+	messages, ok := data["messages"].([]interface{})
+	if !ok {
+		return
+	}
+
+	for _, msg := range messages {
+		msgMap, ok := msg.(map[string]interface{})
+		if !ok {
+			continue
+		}
+
+		// 处理 system 字段（可能是数组格式）
+		if system, ok := msgMap["system"].([]interface{}); ok {
+			for _, item := range system {
+				if itemMap, ok := item.(map[string]interface{}); ok {
+					delete(itemMap, "cache_control")
+				}
+			}
+		}
+
+		// 处理 content 字段
+		content, ok := msgMap["content"]
+		if !ok {
+			continue
+		}
+
+		// content 可能是数组（多模态）或字符串
+		if contentArr, ok := content.([]interface{}); ok {
+			for _, item := range contentArr {
+				if itemMap, ok := item.(map[string]interface{}); ok {
+					delete(itemMap, "cache_control")
+				}
+			}
+		}
+	}
+
+	// 处理顶层 system 字段（Anthropic 格式）
+	if system, ok := data["system"].([]interface{}); ok {
+		for _, item := range system {
+			if itemMap, ok := item.(map[string]interface{}); ok {
+				delete(itemMap, "cache_control")
+			}
+		}
+	}
+}
+
 // RemoveDisabledFields 从请求 JSON 数据中移除渠道设置中禁用的字段
 // service_tier: 服务层级字段，可能导致额外计费（OpenAI、Claude、Responses API 支持）
 // inference_geo: Claude 数据驻留推理区域字段（仅 Claude 支持，默认过滤）
@@ -790,11 +856,13 @@ func FailTaskInfo(reason string) *TaskInfo {
 // store: 数据存储授权字段，涉及用户隐私（仅 OpenAI、Responses API 支持，默认允许透传，禁用后可能导致 Codex 无法使用）
 // safety_identifier: 安全标识符，用于向 OpenAI 报告违规用户（仅 OpenAI 支持，涉及用户隐私）
 // stream_options.include_obfuscation: 响应流混淆控制字段（仅 OpenAI Responses API 支持）
-func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings, channelPassThroughEnabled bool) ([]byte, error) {
+// cache_control: Anthropic 提示缓存字段，部分 OpenAI 协议模型不支持
+func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings, channelPassThroughEnabled bool, channelType int, modelName string) ([]byte, error) {
 	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || channelPassThroughEnabled {
 		return jsonData, nil
 	}
-	if !hasRemovableDisabledField(jsonData, channelOtherSettings) {
+	needsCacheControlStrip := shouldStripCacheControl(channelType, modelName)
+	if !needsCacheControlStrip && !hasRemovableDisabledField(jsonData, channelOtherSettings) {
 		return jsonData, nil
 	}
 
@@ -853,6 +921,11 @@ func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOther
 				}
 			}
 		}
+	}
+
+	// 剥离不支持 cache_control 的模型的 cache_control 字段
+	if shouldStripCacheControl(channelType, modelName) {
+		stripCacheControlFromMessages(data)
 	}
 
 	jsonDataAfter, err := common.Marshal(data)

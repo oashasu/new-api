@@ -2007,7 +2007,7 @@ func TestRemoveDisabledFieldsSkipWhenChannelPassThroughEnabled(t *testing.T) {
 	}`
 	settings := dto.ChannelOtherSettings{}
 
-	out, err := RemoveDisabledFields([]byte(input), settings, true)
+	out, err := RemoveDisabledFields([]byte(input), settings, true, 0, "")
 	if err != nil {
 		t.Fatalf("RemoveDisabledFields returned error: %v", err)
 	}
@@ -2028,7 +2028,7 @@ func TestRemoveDisabledFieldsSkipWhenGlobalPassThroughEnabled(t *testing.T) {
 	}`
 	settings := dto.ChannelOtherSettings{}
 
-	out, err := RemoveDisabledFields([]byte(input), settings, false)
+	out, err := RemoveDisabledFields([]byte(input), settings, false, 0, "")
 	if err != nil {
 		t.Fatalf("RemoveDisabledFields returned error: %v", err)
 	}
@@ -2047,7 +2047,7 @@ func TestRemoveDisabledFieldsDefaultFiltering(t *testing.T) {
 	}`
 	settings := dto.ChannelOtherSettings{}
 
-	out, err := RemoveDisabledFields([]byte(input), settings, false)
+	out, err := RemoveDisabledFields([]byte(input), settings, false, 0, "")
 	if err != nil {
 		t.Fatalf("RemoveDisabledFields returned error: %v", err)
 	}
@@ -2058,7 +2058,7 @@ func TestRemoveDisabledFieldsNoControlledFieldsKeepsBody(t *testing.T) {
 	input := `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`
 	settings := dto.ChannelOtherSettings{}
 
-	out, err := RemoveDisabledFields([]byte(input), settings, false)
+	out, err := RemoveDisabledFields([]byte(input), settings, false, 0, "")
 	if err != nil {
 		t.Fatalf("RemoveDisabledFields returned error: %v", err)
 	}
@@ -2074,7 +2074,7 @@ func TestRemoveDisabledFieldsAllowInferenceGeo(t *testing.T) {
 		AllowInferenceGeo: true,
 	}
 
-	out, err := RemoveDisabledFields([]byte(input), settings, false)
+	out, err := RemoveDisabledFields([]byte(input), settings, false, 0, "")
 	if err != nil {
 		t.Fatalf("RemoveDisabledFields returned error: %v", err)
 	}
@@ -2090,11 +2090,106 @@ func TestRemoveDisabledFieldsAllowSpeed(t *testing.T) {
 		AllowSpeed: true,
 	}
 
-	out, err := RemoveDisabledFields([]byte(input), settings, false)
+	out, err := RemoveDisabledFields([]byte(input), settings, false, 0, "")
 	if err != nil {
 		t.Fatalf("RemoveDisabledFields returned error: %v", err)
 	}
 	assertJSONEqual(t, `{"speed":"fast","store":true}`, string(out))
+}
+
+func TestRemoveDisabledFieldsStripCacheControlForOpenAIGLM(t *testing.T) {
+	// OpenAI 渠道(type=1) + glm-5.2 → 剥离 cache_control
+	input := `{
+		"model": "glm-5.2",
+		"messages": [
+			{"role": "system", "content": [{"type": "text", "text": "You are helpful.", "cache_control": {"type": "ephemeral"}}]},
+			{"role": "user", "content": [{"type": "text", "text": "Hi", "cache_control": {"type": "ephemeral"}}]}
+		]
+	}`
+	settings := dto.ChannelOtherSettings{}
+
+	out, err := RemoveDisabledFields([]byte(input), settings, false, 1, "glm-5.2")
+	if err != nil {
+		t.Fatalf("RemoveDisabledFields returned error: %v", err)
+	}
+
+	// 验证 cache_control 已被剥离
+	var result map[string]interface{}
+	if err := common2.Unmarshal(out, &result); err != nil {
+		t.Fatalf("Unmarshal result failed: %v", err)
+	}
+
+	messages := result["messages"].([]interface{})
+	for _, msg := range messages {
+		msgMap := msg.(map[string]interface{})
+		content := msgMap["content"].([]interface{})
+		for _, item := range content {
+			itemMap := item.(map[string]interface{})
+			if _, exists := itemMap["cache_control"]; exists {
+				t.Errorf("cache_control should be stripped for OpenAI channel + glm-5.2")
+			}
+		}
+	}
+}
+
+func TestRemoveDisabledFieldsKeepCacheControlForAnthropicChannel(t *testing.T) {
+	// Anthropic 渠道(type=14) + glm-5.2 → 保留 cache_control
+	input := `{
+		"model": "glm-5.2",
+		"messages": [
+			{"role": "user", "content": [{"type": "text", "text": "Hi", "cache_control": {"type": "ephemeral"}}]}
+		]
+	}`
+	settings := dto.ChannelOtherSettings{}
+
+	out, err := RemoveDisabledFields([]byte(input), settings, false, 14, "glm-5.2")
+	if err != nil {
+		t.Fatalf("RemoveDisabledFields returned error: %v", err)
+	}
+
+	// 验证 cache_control 被保留
+	var result map[string]interface{}
+	if err := common2.Unmarshal(out, &result); err != nil {
+		t.Fatalf("Unmarshal result failed: %v", err)
+	}
+
+	messages := result["messages"].([]interface{})
+	msgMap := messages[0].(map[string]interface{})
+	content := msgMap["content"].([]interface{})
+	itemMap := content[0].(map[string]interface{})
+	if _, exists := itemMap["cache_control"]; !exists {
+		t.Errorf("cache_control should be kept for Anthropic channel")
+	}
+}
+
+func TestRemoveDisabledFieldsKeepCacheControlForNonGLMModel(t *testing.T) {
+	// OpenAI 渠道(type=1) + gpt-4 → 保留 cache_control
+	input := `{
+		"model": "gpt-4",
+		"messages": [
+			{"role": "user", "content": [{"type": "text", "text": "Hi", "cache_control": {"type": "ephemeral"}}]}
+		]
+	}`
+	settings := dto.ChannelOtherSettings{}
+
+	out, err := RemoveDisabledFields([]byte(input), settings, false, 1, "gpt-4")
+	if err != nil {
+		t.Fatalf("RemoveDisabledFields returned error: %v", err)
+	}
+
+	// 验证 cache_control 被保留
+	var result map[string]interface{}
+	if err := common2.Unmarshal(out, &result); err != nil {
+		t.Fatalf("Unmarshal result failed: %v", err)
+	}
+
+	messages := result["messages"].([]interface{})
+	msgMap := messages[0].(map[string]interface{})
+	content := msgMap["content"].([]interface{})
+	itemMap := content[0].(map[string]interface{})
+	if _, exists := itemMap["cache_control"]; !exists {
+		t.Errorf("cache_control should be kept for non-GLM model")
+	}
 }
 
 func TestApplyParamOverrideWithRelayInfoRecordsOperationAuditInDebugMode(t *testing.T) {
