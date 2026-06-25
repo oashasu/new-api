@@ -1,7 +1,115 @@
 # cache_control 剥离修复部署记录
 
+> **如果只想重新构建镜像，直接跳到 [标准打包流程](#标准打包流程)**
+
 ## 修复目的
 Claude Code 发送 Anthropic 格式请求时携带 `cache_control` 字段，部分 OpenAI 协议模型（如 GLM-5.2）不兼容该字段，导致 400 错误。
+
+---
+
+## 标准打包流程
+
+**这是一个 Go + embedded 前端的项目。Docker 构建的最大障碍是前端 bun 依赖。最可靠的修复方式是在本地编译 Go 二进制，再替换到现有镜像中。**
+
+### 前置条件
+
+| 工具 | 验证命令 | 常见问题 |
+|------|---------|---------|
+| Go 1.22+ | `go version` | 用 `brew install go` 安装 |
+| Docker Desktop | `docker info` | 确保 Keychain 已解锁 |
+
+如果 Docker 拉取镜像报 `keychain cannot be accessed`：
+```bash
+security -v unlock-keychain ~/Library/Keychains/login.keychain-db
+```
+
+### 步骤 1：解决 `//go:embed` 要求
+
+Go 用 `//go:embed web/default/dist/* web/classic/dist/*` 把前端嵌入二进制，dist 目录必须存在：
+
+```bash
+cd <你的项目目录>
+mkdir -p web/default/dist web/classic/dist
+echo '<html></html>' > web/default/dist/index.html
+echo '<html></html>' > web/classic/dist/index.html
+```
+
+> **为什么需要？** Go 1.21+ embed 要求目标路径存在且有文件，否则编译失败
+> **踩坑记录**：尝试 16-18
+
+### 步骤 2：本地编译 Linux 二进制
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+  -ldflags "-s -w -X 'github.com/Calcium-Ion/new-api/common.Version=$(cat VERSION)'" \
+  -o new-api-linux .
+```
+
+> **注意架构**：`GOOS=linux GOARCH=amd64` 必须指定（macOS arm64 不能直接在 Linux Docker 容器运行）
+> **注意版本号**：如果 VERSION 文件为空，编译产物版本号为空（不影响功能）
+
+### 步骤 3：构建最小替换镜像
+
+创建 `Dockerfile.binary-only`：
+
+```dockerfile
+FROM calciumion/new-api:latest
+COPY new-api-linux /new-api
+EXPOSE 3000
+WORKDIR /data
+ENTRYPOINT ["/new-api"]
+```
+
+构建：
+```bash
+docker build -f Dockerfile.binary-only -t <新镜像标签> .
+```
+
+> **原理**：从现有运行镜像复制前端（已正常工作的），只替换 Go 二进制
+> **前置条件**：本地已创建占位 dist 目录并编译通过
+> **踩坑记录**：尝试 1-15（各种 Dockerfile 构建方式全部失败）
+
+### 步骤 4：测试 + 切换
+
+```bash
+# 启动测试容器（端口 3001，不影响现有 3000）
+docker run -d --name <测试容器名> \
+  -p 3001:3000 \
+  -v ~/one-api-data:/data \
+  <新镜像标签>
+
+# 验证
+curl -X POST http://localhost:3001/v1/...
+# 确认无误后切换
+```
+
+> **关键**：始终用不同端口先测试，确认无误再切换到 3000
+
+### 完整流程示例
+
+```bash
+# 全部命令一行粘贴
+security -v unlock-keychain ~/Library/Keychains/login.keychain-db
+cd ~/sandbox/personal/new-api-cache-control-fix
+mkdir -p web/default/dist web/classic/dist
+echo '<html></html>' > web/default/dist/index.html
+echo '<html></html>' > web/classic/dist/index.html
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w" -o new-api-linux .
+docker build -f Dockerfile.binary-only -t calciumion/new-api:custom-fix .
+docker run -d --name test-fix -p 3001:3000 -v ~/one-api-data:/data calciumion/new-api:custom-fix
+```
+
+---
+
+## 前车之鉴（快速参考）
+
+| 问题 | 现象 | 原因 | 正确做法 |
+|------|------|------|---------|
+| bun 依赖解析失败 | `error: No version matching "^X.Y.Z"` | bun.lock 与 bun 版本不兼容 | **不要尝试修复前端构建**，用二进制替换方案 |
+| Docker --from 变量 | `variable expansion is not supported for --from` | Docker 不支持 `COPY --from=${VAR}` | 硬编码镜像名 |
+| keychain 拒绝访问 | `keychain cannot be accessed` | 沙箱无 GUI，keychain 锁定 | `security unlock-keychain` |
+| embed 目录不存在 | `contains no embeddable files` | Go embed 要求文件存在 | `mkdir + touch` 创建占位文件 |
+| macOS 二进制到 Linux | `exec format error` | 架构不匹配 | 必须 `GOOS=linux GOARCH=amd64` |
 
 ## 基础信息
 
@@ -11,7 +119,7 @@ Claude Code 发送 Anthropic 格式请求时携带 `cache_control` 字段，部�
 | 基准 Commit | `9ba251c` — perf(web): streamline table actions and destructive dialogs (#5645) |
 | 基准版本 | 最新 latest（Docker 镜像 `calciumion/new-api:latest` 构建于 2026-05-26） |
 | 工作目录 | `/Users/claw/sandbox/temp_new_api`（原始克隆） |
-| 存档目录 | `/Users/claw/sandbox/labs/new-api-cache-control-fix/` |
+| 存档目录 | `/Users/claw/sandbox/personal/new-api-cache-control-fix/` |
 | 新镜像 | `calciumion/new-api:cache-fix` |
 | 容器名 | `one-api-test` → `one-api-new`（最后切换时改名） |
 

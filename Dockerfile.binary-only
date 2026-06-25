@@ -1,0 +1,8 @@
+FROM calciumion/new-api:latest
+
+# 替换二进制文件
+COPY new-api-linux /new-api
+
+EXPOSE 3000
+WORKDIR /data
+ENTRYPOINT ["/new-api"]
